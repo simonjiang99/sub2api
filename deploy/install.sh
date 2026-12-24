@@ -7,6 +7,21 @@
 
 set -e
 
+# Bash 4+ is required for associative arrays used by the localized message table.
+# Keep this guard before any Bash 4-only syntax so older shells fail with a clear hint.
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "Error: This installer must be run with Bash 4.0 or later." >&2
+    echo "Please install Bash 4+ and run it with that interpreter." >&2
+    exit 1
+fi
+
+BASH_MAJOR_VERSION="${BASH_VERSION%%.*}"
+if [ "$BASH_MAJOR_VERSION" -lt 4 ]; then
+    echo "Error: Bash 4.0 or later is required. Current version: $BASH_VERSION" >&2
+    echo "Please install Bash 4+ and retry with that interpreter." >&2
+    exit 1
+fi
+
 # Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -465,10 +480,58 @@ check_dependencies() {
     fi
 }
 
+# Authenticate only GitHub REST API requests. Release asset downloads must stay anonymous.
+github_api_curl() {
+    local arg
+    local expect_value=false
+    local url
+
+    if [ "$#" -lt 1 ]; then
+        echo "github_api_curl requires exactly one GitHub API URL" >&2
+        return 2
+    fi
+    url="${!#}"
+
+    # Keep authenticated invocations constrained to the options used below. In
+    # particular, curl config, --url, and --next could add another destination.
+    for arg in "${@:1:$#-1}"; do
+        if [ "$expect_value" = true ]; then
+            expect_value=false
+            continue
+        fi
+        case "$arg" in
+            -s|--silent)
+                ;;
+            --connect-timeout|--max-time|-o|--output|-w|--write-out)
+                expect_value=true
+                ;;
+            *)
+                echo "Unsafe github_api_curl argument: $arg" >&2
+                return 2
+                ;;
+        esac
+    done
+
+    if [ "$expect_value" = true ] || [[ "$url" != https://api.github.com/* ]]; then
+        echo "github_api_curl requires exactly one GitHub API URL" >&2
+        return 2
+    fi
+
+    if [ -n "${UPDATE_GITHUB_TOKEN:-}" ]; then
+        if [[ "$UPDATE_GITHUB_TOKEN" == *$'\n'* || "$UPDATE_GITHUB_TOKEN" == *$'\r'* || "$UPDATE_GITHUB_TOKEN" == *'"'* || "$UPDATE_GITHUB_TOKEN" == *'\'* ]]; then
+            echo "UPDATE_GITHUB_TOKEN contains unsupported characters" >&2
+            return 2
+        fi
+        printf 'header = "Authorization: Bearer %s"\n' "$UPDATE_GITHUB_TOKEN" | UPDATE_GITHUB_TOKEN= GITHUB_TOKEN= GH_TOKEN= curl -q --globoff --config - "$@"
+    else
+        UPDATE_GITHUB_TOKEN= GITHUB_TOKEN= GH_TOKEN= curl -q --globoff "$@"
+    fi
+}
+
 # Get latest release version
 get_latest_version() {
     print_info "$(msg 'fetching_version')"
-    LATEST_VERSION=$(curl -s --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null | grep '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')
+    LATEST_VERSION=$(github_api_curl -s --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null | grep '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/')
 
     if [ -z "$LATEST_VERSION" ]; then
         print_error "$(msg 'failed_get_version')"
@@ -484,7 +547,7 @@ list_versions() {
     print_info "$(msg 'fetching_versions')"
 
     local versions
-    versions=$(curl -s --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${GITHUB_REPO}/releases" 2>/dev/null | grep '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/' | head -20)
+    versions=$(github_api_curl -s --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${GITHUB_REPO}/releases" 2>/dev/null | grep '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/' | head -20)
 
     if [ -z "$versions" ]; then
         print_error "$(msg 'failed_get_version')"
@@ -521,7 +584,7 @@ validate_version() {
 
     # Check if the release exists
     local http_code
-    http_code=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${GITHUB_REPO}/releases/tags/${version}" 2>/dev/null)
+    http_code=$(github_api_curl -s -o /dev/null -w "%{http_code}" --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${GITHUB_REPO}/releases/tags/${version}" 2>/dev/null)
 
     # Check for network errors (empty or non-numeric response)
     if [ -z "$http_code" ] || ! [[ "$http_code" =~ ^[0-9]+$ ]]; then
@@ -593,9 +656,15 @@ download_and_extract() {
     # Create install directory
     mkdir -p "$INSTALL_DIR"
 
-    # Copy binary
-    cp "$TEMP_DIR/sub2api" "$INSTALL_DIR/sub2api"
-    chmod +x "$INSTALL_DIR/sub2api"
+    # Atomic replacement via staging file in the same directory so upgrading a
+    # live running binary never triggers Linux ETXTBSY ("Text file busy").
+    local staged_bin="$INSTALL_DIR/.sub2api.new.$$"
+    cp "$TEMP_DIR/sub2api" "$staged_bin"
+    chmod 0755 "$staged_bin"
+    if id "$SERVICE_USER" &>/dev/null; then
+        chown "$SERVICE_USER:$SERVICE_USER" "$staged_bin"
+    fi
+    mv -f "$staged_bin" "$INSTALL_DIR/sub2api"
 
     # Copy deploy files if they exist in the archive
     if [ -d "$TEMP_DIR/deploy" ]; then
@@ -665,6 +734,7 @@ User=sub2api
 Group=sub2api
 WorkingDirectory=/opt/sub2api
 ExecStart=/opt/sub2api/sub2api
+ExecReload=/bin/kill -USR2 \$MAINPID
 Restart=always
 RestartSec=5
 StandardOutput=journal
@@ -788,6 +858,33 @@ print_completion() {
     echo "=============================================="
 }
 
+# Verify that the currently running MainPID is a live Sub2API graceful supervisor
+# (not a legacy pre-supervisor process or a SUB2API_NO_SUPERVISOR=1 process that
+# happens to have plugin subprocesses).
+is_running_graceful_supervisor() {
+    local main_pid="$1"
+    [ -n "$main_pid" ] && [ "$main_pid" != "0" ] && [ -d "/proc/$main_pid" ] || return 1
+    "$INSTALL_DIR/sub2api" -graceful-check >/dev/null 2>&1 || return 1
+
+    # Explicit standalone mode ignores SIGUSR2 and must use systemctl restart.
+    if [ -r "/proc/$main_pid/environ" ] && tr '\0' '\n' < "/proc/$main_pid/environ" 2>/dev/null | grep -qx 'SUB2API_NO_SUPERVISOR=1'; then
+        return 1
+    fi
+
+    local status_file proc_dir ppid
+    for status_file in /proc/[0-9]*/status; do
+        [ -r "$status_file" ] || continue
+        ppid=$(awk '/^PPid:/ {print $2}' "$status_file" 2>/dev/null || true)
+        if [ "$ppid" = "$main_pid" ]; then
+            proc_dir="${status_file%/status}"
+            if [ -r "$proc_dir/environ" ] && tr '\0' '\n' < "$proc_dir/environ" 2>/dev/null | grep -qx 'SUB2API_WORKER=1'; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
 # Upgrade function
 upgrade() {
     # Check if Sub2API is installed
@@ -803,26 +900,38 @@ upgrade() {
     CURRENT_VERSION=$("$INSTALL_DIR/sub2api" --version 2>/dev/null | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' || echo "unknown")
     print_info "$(msg 'current_version'): $CURRENT_VERSION"
 
-    # Stop service
+    # Detect whether the currently running instance supports zero-downtime blue-green reload
+    local can_hot_reload=false
+    local running_main_pid=""
     if systemctl is-active --quiet sub2api; then
-        print_info "$(msg 'stopping_service')"
-        systemctl stop sub2api
+        running_main_pid=$(systemctl show -p MainPID --value sub2api 2>/dev/null || echo "")
+        if is_running_graceful_supervisor "$running_main_pid"; then
+            can_hot_reload=true
+        fi
     fi
+
+    # Resolve and download new version BEFORE stopping/reloading so a network failure never causes downtime
+    get_latest_version
 
     # Backup current binary
     cp "$INSTALL_DIR/sub2api" "$INSTALL_DIR/sub2api.backup"
     print_info "$(msg 'backup_created'): $INSTALL_DIR/sub2api.backup"
 
-    # Download and install new version
-    get_latest_version
     download_and_extract
-
-    # Set permissions
     chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/sub2api"
 
-    # Start service
+    if [ "$can_hot_reload" = true ]; then
+        local main_pid
+        main_pid=$(systemctl show -p MainPID --value sub2api 2>/dev/null || echo "")
+        if [ -n "$main_pid" ] && [ "$main_pid" != "0" ] && kill -USR2 "$main_pid" 2>/dev/null; then
+            print_success "$(msg 'upgrade_complete') (zero-downtime reload, MainPID=$main_pid)"
+            return 0
+        fi
+    fi
+
+    # Legacy or stopped service fallback: restart via systemd
     print_info "$(msg 'starting_service')"
-    systemctl start sub2api
+    systemctl restart sub2api
 
     print_success "$(msg 'upgrade_complete')"
 }
@@ -855,10 +964,14 @@ install_version() {
         exit 0
     fi
 
-    # Stop service if running
+    # Detect whether the currently running instance supports zero-downtime blue-green reload
+    local can_hot_reload=false
+    local running_main_pid=""
     if systemctl is-active --quiet sub2api; then
-        print_info "$(msg 'stopping_service')"
-        systemctl stop sub2api
+        running_main_pid=$(systemctl show -p MainPID --value sub2api 2>/dev/null || echo "")
+        if is_running_graceful_supervisor "$running_main_pid"; then
+            can_hot_reload=true
+        fi
     fi
 
     # Backup current binary (for potential recovery)
@@ -876,19 +989,28 @@ install_version() {
     # Set LATEST_VERSION to the target version for download_and_extract
     LATEST_VERSION="$target_version"
 
-    # Download and install
+    # Download and install atomically while service stays online
     download_and_extract
 
     # Set permissions
     chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/sub2api"
 
-    # Start service
-    print_info "$(msg 'starting_service')"
-    if systemctl start sub2api; then
-        print_success "$(msg 'service_started')"
+    if [ "$can_hot_reload" = true ]; then
+        local main_pid
+        main_pid=$(systemctl show -p MainPID --value sub2api 2>/dev/null || echo "")
+        if [ -n "$main_pid" ] && [ "$main_pid" != "0" ] && kill -USR2 "$main_pid" 2>/dev/null; then
+            print_success "$(msg 'service_started') (zero-downtime reload, MainPID=$main_pid)"
+        else
+            systemctl restart sub2api
+        fi
     else
-        print_error "$(msg 'service_start_failed')"
-        print_info "sudo journalctl -u sub2api -n 50"
+        print_info "$(msg 'starting_service')"
+        if systemctl restart sub2api; then
+            print_success "$(msg 'service_started')"
+        else
+            print_error "$(msg 'service_start_failed')"
+            print_info "sudo journalctl -u sub2api -n 50"
+        fi
     fi
 
     # Print completion message

@@ -66,6 +66,55 @@ func TestShouldRefreshOpenAICodexSnapshot(t *testing.T) {
 	}
 }
 
+// TestShouldRefreshOpenAICodexSnapshot_SparkShadowIgnoresWSv2 外审第9轮 P1:spark 影子用量走
+// QueryUsage(/wham/usage,与 WSv2 无关),staleness 不得被 WSv2 门控,否则首刷后窗口永久冻结。
+func TestShouldRefreshOpenAICodexSnapshot_SparkShadowIgnoresWSv2(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	usage := &UsageInfo{
+		FiveHour: &UsageProgress{Utilization: 0},
+		SevenDay: &UsageProgress{Utilization: 0},
+	}
+	staleAt := now.Add(-(openAIProbeCacheTTL + time.Minute)).Format(time.RFC3339)
+	freshAt := now.Add(-time.Minute).Format(time.RFC3339)
+	parentID := int64(7001)
+
+	// 影子无 WSv2,但首刷后窗口已存在;过期 codex_usage_updated_at 必须触发再刷新。
+	shadowStale := &Account{
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		ParentAccountID: &parentID,
+		QuotaDimension:  QuotaDimensionSpark,
+		Extra:           map[string]any{"codex_usage_updated_at": staleAt},
+	}
+	if !shouldRefreshOpenAICodexSnapshot(shadowStale, usage, now) {
+		t.Fatal("expected stale spark shadow (no WSv2) to trigger refresh")
+	}
+
+	// 影子时间戳仍新鲜→不刷(TTL 生效)。
+	shadowFresh := &Account{
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		ParentAccountID: &parentID,
+		QuotaDimension:  QuotaDimensionSpark,
+		Extra:           map[string]any{"codex_usage_updated_at": freshAt},
+	}
+	if shouldRefreshOpenAICodexSnapshot(shadowFresh, usage, now) {
+		t.Fatal("expected fresh spark shadow to skip refresh (TTL not elapsed)")
+	}
+
+	// 反向对照:普通账号无 WSv2 + 过期时间戳→仍不刷(WSv2 门控普通账号的 probe 刷新)。
+	normalNoWS := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra:    map[string]any{"codex_usage_updated_at": staleAt},
+	}
+	if shouldRefreshOpenAICodexSnapshot(normalNoWS, usage, now) {
+		t.Fatal("expected non-WSv2 normal account to skip codex probe refresh")
+	}
+}
+
 func TestExtractOpenAICodexProbeUpdatesAccepts429WithCodexHeaders(t *testing.T) {
 	t.Parallel()
 
@@ -92,30 +141,7 @@ func TestExtractOpenAICodexProbeUpdatesAccepts429WithCodexHeaders(t *testing.T) 
 	}
 }
 
-func TestExtractOpenAICodexProbeSnapshotAccepts429WithResetAt(t *testing.T) {
-	t.Parallel()
-
-	headers := make(http.Header)
-	headers.Set("x-codex-primary-used-percent", "100")
-	headers.Set("x-codex-primary-reset-after-seconds", "604800")
-	headers.Set("x-codex-primary-window-minutes", "10080")
-	headers.Set("x-codex-secondary-used-percent", "100")
-	headers.Set("x-codex-secondary-reset-after-seconds", "18000")
-	headers.Set("x-codex-secondary-window-minutes", "300")
-
-	updates, resetAt, err := extractOpenAICodexProbeSnapshot(&http.Response{StatusCode: http.StatusTooManyRequests, Header: headers})
-	if err != nil {
-		t.Fatalf("extractOpenAICodexProbeSnapshot() error = %v", err)
-	}
-	if len(updates) == 0 {
-		t.Fatal("expected codex probe updates from 429 headers")
-	}
-	if resetAt == nil {
-		t.Fatal("expected resetAt from exhausted codex headers")
-	}
-}
-
-func TestAccountUsageService_PersistOpenAICodexProbeSnapshotSetsRateLimit(t *testing.T) {
+func TestAccountUsageService_PersistOpenAICodexProbeSnapshotOnlyUpdatesExtra(t *testing.T) {
 	t.Parallel()
 
 	repo := &accountUsageCodexProbeRepo{
@@ -123,12 +149,10 @@ func TestAccountUsageService_PersistOpenAICodexProbeSnapshotSetsRateLimit(t *tes
 		rateLimitCh:   make(chan time.Time, 1),
 	}
 	svc := &AccountUsageService{accountRepo: repo}
-	resetAt := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
-
 	svc.persistOpenAICodexProbeSnapshot(321, map[string]any{
 		"codex_7d_used_percent": 100.0,
-		"codex_7d_reset_at":     resetAt.Format(time.RFC3339),
-	}, &resetAt)
+		"codex_7d_reset_at":     time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339),
+	})
 
 	select {
 	case updates := <-repo.updateExtraCh:
@@ -136,16 +160,139 @@ func TestAccountUsageService_PersistOpenAICodexProbeSnapshotSetsRateLimit(t *tes
 			t.Fatalf("codex_7d_used_percent = %v, want 100", got)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("waiting for codex probe extra persistence timed out")
+		t.Fatal("等待 codex 探测快照写入 extra 超时")
 	}
 
 	select {
 	case got := <-repo.rateLimitCh:
-		if got.Before(resetAt.Add(-time.Second)) || got.After(resetAt.Add(time.Second)) {
-			t.Fatalf("rate limit resetAt = %v, want around %v", got, resetAt)
+		t.Fatalf("不应将探测快照写入运行时限流状态: %v", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestAccountUsageService_GetOpenAIUsage_DoesNotPromoteCodexExtraToRateLimit(t *testing.T) {
+	t.Parallel()
+
+	resetAt := time.Now().Add(6 * 24 * time.Hour).UTC().Truncate(time.Second)
+	repo := &accountUsageCodexProbeRepo{
+		rateLimitCh: make(chan time.Time, 1),
+	}
+	svc := &AccountUsageService{accountRepo: repo}
+	account := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			"codex_5h_used_percent": 1.0,
+			"codex_5h_reset_at":     time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339),
+			"codex_7d_used_percent": 100.0,
+			"codex_7d_reset_at":     resetAt.Format(time.RFC3339),
+		},
+	}
+
+	usage, err := svc.getOpenAIUsage(context.Background(), account, false)
+	if err != nil {
+		t.Fatalf("getOpenAIUsage() error = %v", err)
+	}
+	if usage.SevenDay == nil || usage.SevenDay.Utilization != 100.0 {
+		t.Fatalf("预期 7 天用量仍然可见，实际为 %#v", usage.SevenDay)
+	}
+	if account.RateLimitResetAt != nil {
+		t.Fatalf("不应让已耗尽的 codex extra 改写运行时限流状态: %v", account.RateLimitResetAt)
+	}
+	select {
+	case got := <-repo.rateLimitCh:
+		t.Fatalf("不应将已耗尽的 codex extra 持久化为运行时限流状态: %v", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestAccountUsageService_GetOpenAIUsage_PreservesSnapshotObservationTime(t *testing.T) {
+	t.Parallel()
+	observedAt := time.Now().Add(-48 * time.Hour).UTC().Truncate(time.Second)
+	for _, stamp := range []string{observedAt.Format(time.RFC3339), "", "invalid"} {
+		t.Run(stamp, func(t *testing.T) {
+			account := &Account{
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeOAuth,
+				Extra: map[string]any{
+					"codex_5h_used_percent":  10.0,
+					"codex_7d_used_percent":  100.0,
+					"codex_usage_updated_at": stamp,
+				},
+			}
+			usage, err := (&AccountUsageService{}).getOpenAIUsage(context.Background(), account, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stamp == observedAt.Format(time.RFC3339) {
+				if usage.UpdatedAt == nil || !usage.UpdatedAt.Equal(observedAt) {
+					t.Fatalf("cached snapshot must keep its observation time %v, got %v", observedAt, usage.UpdatedAt)
+				}
+			} else if usage.UpdatedAt != nil {
+				t.Fatalf("unknown observation time must not become the request time: %v", usage.UpdatedAt)
+			}
+			if usage.Source != "passive" || usage.Error != "" {
+				t.Fatalf("snapshot read should be passive, not a failed refresh: %#v", usage)
+			}
+		})
+	}
+}
+
+func TestAccountUsageService_GetOpenAIUsage_RefreshFailureKeepsCachedDataAndReportsError(t *testing.T) {
+	t.Parallel()
+	observedAt := time.Now().Add(-24 * time.Hour).UTC().Truncate(time.Second)
+	for _, shadow := range []bool{false, true} {
+		account := &Account{
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Extra: map[string]any{
+				"codex_7d_used_percent":  100.0,
+				"codex_usage_updated_at": observedAt.Format(time.RFC3339),
+			},
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("waiting for codex probe rate limit persistence timed out")
+		if shadow {
+			parentID := int64(10)
+			account.ParentAccountID = &parentID
+			account.QuotaDimension = QuotaDimensionSpark
+		}
+		// Ordinary accounts have no token; shadow accounts have no quota service.
+		// Neither case may turn a failed query into a fresh, successful snapshot.
+		usage, err := (&AccountUsageService{}).getOpenAIUsage(context.Background(), account, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if usage.ErrorCode != "quota_refresh_failed" || usage.Error == "" {
+			t.Fatalf("refresh failure was hidden (shadow=%v): %#v", shadow, usage)
+		}
+		if usage.SevenDay == nil || usage.SevenDay.Utilization != 100 {
+			t.Fatalf("last known quota should remain available: %#v", usage.SevenDay)
+		}
+		if usage.UpdatedAt == nil || !usage.UpdatedAt.Equal(observedAt) || usage.Source != "passive" {
+			t.Fatalf("failed refresh must not advance snapshot freshness: %#v", usage)
+		}
+		if account.RateLimitResetAt != nil || account.Extra["codex_usage_updated_at"] != observedAt.Format(time.RFC3339) {
+			t.Fatal("failed refresh must not mutate the snapshot or scheduler state")
+		}
+	}
+}
+
+func TestAccountUsageService_GetOpenAIUsage_RefreshFailureWithoutSnapshot(t *testing.T) {
+	t.Parallel()
+	svc := &AccountUsageService{usageLogRepo: &usageBatchLogRepoStub{}}
+	usage, err := svc.getOpenAIUsage(context.Background(), &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.ErrorCode != "quota_refresh_failed" || usage.UpdatedAt != nil {
+		t.Fatalf("missing upstream quota must remain unknown after failure: %#v", usage)
+	}
+	for name, window := range map[string]*UsageProgress{"5h": usage.FiveHour, "7d": usage.SevenDay} {
+		if window == nil || window.WindowStats == nil || !window.UtilizationUnknown {
+			t.Errorf("%s should keep local stats while marking quota unknown: %#v", name, window)
+		}
 	}
 }
 
@@ -198,4 +345,51 @@ func TestBuildCodexUsageProgressFromExtra_ZerosExpiredWindow(t *testing.T) {
 			t.Fatalf("expected Utilization=0 for expired 7d window, got %v", progress.Utilization)
 		}
 	})
+}
+
+type stubClaudeUsageFetcher struct {
+	lastOpts *ClaudeUsageFetchOptions
+}
+
+func (s *stubClaudeUsageFetcher) FetchUsage(context.Context, string, string) (*ClaudeUsageResponse, error) {
+	return &ClaudeUsageResponse{}, nil
+}
+
+func (s *stubClaudeUsageFetcher) FetchUsageWithOptions(_ context.Context, opts *ClaudeUsageFetchOptions) (*ClaudeUsageResponse, error) {
+	s.lastOpts = opts
+	return &ClaudeUsageResponse{}, nil
+}
+
+func TestFetchOAuthUsageRawSanitizesPoisonedThirdPartyFingerprint(t *testing.T) {
+	const desktop3pUA = "claude-cli/2.1.330 (external, claude-desktop-3p, agent-sdk/0.3.330)"
+	cache := &stubIdentityCache{fingerprint: &Fingerprint{
+		UserAgent: desktop3pUA,
+		ClientID:  "cid-1",
+		UpdatedAt: time.Now().Unix(),
+	}}
+	fetcher := &stubClaudeUsageFetcher{}
+	svc := &AccountUsageService{
+		usageFetcher:  fetcher,
+		identityCache: cache,
+	}
+	account := &Account{
+		ID:          1,
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "tok"},
+	}
+
+	if _, err := svc.fetchOAuthUsageRaw(context.Background(), account); err != nil {
+		t.Fatalf("fetchOAuthUsageRaw failed: %v", err)
+	}
+	if fetcher.lastOpts == nil || fetcher.lastOpts.Fingerprint == nil {
+		t.Fatalf("expected fingerprint to be passed to usage fetcher")
+	}
+	const wantUA = "claude-cli/2.1.330 (external, cli)"
+	if fetcher.lastOpts.Fingerprint.UserAgent != wantUA {
+		t.Fatalf("got User-Agent %q, want %q", fetcher.lastOpts.Fingerprint.UserAgent, wantUA)
+	}
+	if cache.setCalls != 0 {
+		t.Fatalf("expected usage fetch not to write cache, got %d writes", cache.setCalls)
+	}
 }

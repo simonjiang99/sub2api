@@ -12,7 +12,9 @@
         {{ t('pagination.previous') }}
       </button>
       <span class="text-sm text-gray-700 dark:text-gray-300">
-        {{ t('pagination.pageOf', { page, total: totalPages }) }}
+        {{ totalIsLowerBound
+          ? t('pagination.pageOfAtLeast', { page, total: totalPages })
+          : t('pagination.pageOf', { page, total: totalPages }) }}
       </span>
       <button
         @click="goToPage(page + 1)"
@@ -31,7 +33,7 @@
           <span class="font-medium">{{ fromItem }}</span>
           {{ t('pagination.to') }}
           <span class="font-medium">{{ toItem }}</span>
-          {{ t('pagination.of') }}
+          {{ totalIsLowerBound ? t('pagination.ofAtLeast') : t('pagination.of') }}
           <span class="font-medium">{{ total }}</span>
           {{ t('pagination.results') }}
         </p>
@@ -123,11 +125,13 @@ import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import Select from './Select.vue'
 import { getConfiguredTablePageSizeOptions, normalizeTablePageSize } from '@/utils/tablePreferences'
+import { setPersistedPageSize } from '@/composables/usePersistedPageSize'
 
 const { t } = useI18n()
 
 interface Props {
   total: number
+  totalIsLowerBound?: boolean
   page: number
   pageSize: number
   pageSizeOptions?: number[]
@@ -141,6 +145,7 @@ interface Emits {
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  totalIsLowerBound: false,
   pageSizeOptions: () => getConfiguredTablePageSizeOptions(),
   showPageSizeSelector: true,
   showJump: false
@@ -224,11 +229,12 @@ const goToPage = (newPage: number) => {
 const handlePageSizeChange = (value: string | number | boolean | null) => {
   if (value === null || typeof value === 'boolean') return
   const newPageSize = normalizeTablePageSize(typeof value === 'string' ? parseInt(value, 10) : value)
+  setPersistedPageSize(newPageSize)
   emit('update:pageSize', newPageSize)
 }
 
 const submitJump = () => {
-  const value = jumpPage.value.trim()
+  const value = String(jumpPage.value).trim()
   if (!value) return
   const pageNum = Number.parseInt(value, 10)
   if (Number.isNaN(pageNum)) return

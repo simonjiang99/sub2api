@@ -48,6 +48,21 @@ func TestCalculateImageCost_GroupCustomPricing(t *testing.T) {
 	require.InDelta(t, 0.30, cost.TotalCost, 0.0001)
 }
 
+func TestCalculateImageCost_NormalizesInvalidSizeTo2K(t *testing.T) {
+	svc := &BillingService{}
+
+	price2K := 0.25
+	groupConfig := &ImagePriceConfig{Price2K: &price2K}
+
+	for _, imageSize := range []string{"", "auto", "not-a-size"} {
+		t.Run(imageSize, func(t *testing.T) {
+			cost := svc.CalculateImageCost("gemini-3-pro-image", imageSize, 2, groupConfig, 1.0)
+			require.InDelta(t, 0.50, cost.TotalCost, 0.0001)
+			require.InDelta(t, 0.50, cost.ActualCost, 0.0001)
+		})
+	}
+}
+
 // TestCalculateImageCost_4KDoublePrice 测试 4K 默认价格翻倍
 func TestCalculateImageCost_4KDoublePrice(t *testing.T) {
 	svc := &BillingService{}
@@ -90,13 +105,14 @@ func TestCalculateImageCost_NegativeCount(t *testing.T) {
 	require.Equal(t, 0.0, cost.ActualCost)
 }
 
-// TestCalculateImageCost_ZeroRateMultiplier 测试费率倍数为 0 时默认使用 1.0
+// TestCalculateImageCost_ZeroRateMultiplier 锁定新行为：倍率 0 直接按 0 计费
+// （保存时已强制 > 0；若仍有 0 泄漏到计费层，零消耗比历史的 1.0 更安全）。
 func TestCalculateImageCost_ZeroRateMultiplier(t *testing.T) {
 	svc := &BillingService{}
 
 	cost := svc.CalculateImageCost("gemini-3-pro-image", "2K", 1, nil, 0)
 	require.InDelta(t, 0.201, cost.TotalCost, 0.0001)
-	require.InDelta(t, 0.201, cost.ActualCost, 0.0001) // 0 倍率当作 1.0 处理
+	require.InDelta(t, 0.0, cost.ActualCost, 1e-10)
 }
 
 // TestGetImageUnitPrice_GroupPriorityOverDefault 测试分组价格优先于默认价格
@@ -146,4 +162,21 @@ func TestGetDefaultImagePrice_FallbackHardcoded(t *testing.T) {
 
 	cost = svc.CalculateImageCost("gemini-3-pro-image", "2K", 1, nil, 1.0)
 	require.InDelta(t, 0.201, cost.TotalCost, 0.0001)
+
+	cost = svc.CalculateImageCost("gemini-3-pro-image", "8K", 1, nil, 1.0)
+	require.InDelta(t, 0.536, cost.TotalCost, 0.0001)
+}
+
+func TestCalculateImageCost_8KGroupAndNanoBanana3Defaults(t *testing.T) {
+	svc := &BillingService{}
+
+	price8K := 0.42
+	groupConfig := &ImagePriceConfig{Price8K: &price8K}
+	cost := svc.CalculateImageCost("gemini-nano-banana-3", "8K", 2, groupConfig, 1.0)
+	require.InDelta(t, 0.84, cost.TotalCost, 1e-6)
+
+	require.InDelta(t, 0.0336, svc.CalculateImageCost("gemini-nano-banana-3", "1K", 1, nil, 1.0).TotalCost, 1e-6)
+	require.InDelta(t, 0.0504, svc.CalculateImageCost("gemini-nano-banana-3", "2K", 1, nil, 1.0).TotalCost, 1e-6)
+	require.InDelta(t, 0.1130, svc.CalculateImageCost("gemini-nano-banana-3", "4K", 1, nil, 1.0).TotalCost, 1e-6)
+	require.InDelta(t, 0.3402, svc.CalculateImageCost("gemini-nano-banana-3", "8K", 1, nil, 1.0).TotalCost, 1e-6)
 }

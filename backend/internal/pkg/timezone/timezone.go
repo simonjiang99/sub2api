@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"time"
+	_ "time/tzdata" // 内置 IANA 时区回退库，确保在未安装 tzdata 的精简 Linux 发行版/容器中也能正常启动
 )
 
 var (
@@ -79,6 +80,11 @@ func Name() string {
 		return "Local"
 	}
 	return tzName
+}
+
+// UTCOffset returns the current UTC offset of the configured timezone, e.g. "+08:00".
+func UTCOffset() string {
+	return getUTCOffset(Location())
 }
 
 // StartOfDay returns the start of the given day (00:00:00) in the configured timezone.
